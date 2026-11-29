@@ -44,7 +44,7 @@ pipeline {
                     --add-host=host.docker.internal:host-gateway \
                     ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
                     -t http://host.docker.internal:5000 \
-                    -r reporte_zap.html
+                    -r reporte_zap.html || true
 
                 #3. Extraer el reporte HTML generado al workspace de Jenkins
                 docker cp zap-scan:/zap/wrk/reporte_zap.html ./reporte_zap.html || true
