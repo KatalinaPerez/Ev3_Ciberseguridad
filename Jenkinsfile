@@ -36,22 +36,11 @@ pipeline {
             steps {
                 echo '=== Etapa 4: Escaneo Dinámico de Seguridad (DAST) con OWASP ZAP ==='
                 sh '''
-                #1. Eliminar cualquier contenedor ZAP anterior
                 docker rm -f zap-scan || true
-
-                #2. Ejecutar escaneo basico de ZAP
-                docker run --name zap-scan \
+                docker run --rm --name zap-scan \
                     --add-host=host.docker.internal:host-gateway \
                     ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
-                    -t http://host.docker.internal:5000 \
-                    -r reporte_zap.html || true
-
-                #3. Extraer el reporte HTML generado al workspace de Jenkins
-                docker cp zap-scan:/zap/wrk/reporte_zap.html ./reporte_zap.html || true
-
-                #4. Limpiar contenedor de ZAP
-                docker rm -f zap-scan || true
-
+                    -t http://host.docker.internal:5000 || true
                 '''
             }
         }
