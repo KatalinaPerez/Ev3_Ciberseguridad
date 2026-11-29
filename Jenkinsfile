@@ -36,11 +36,15 @@ pipeline {
             steps {
                 echo '=== Etapa 4: Escaneo Dinámico de Seguridad (DAST) con OWASP ZAP ==='
                 sh '''
-                docker rm -f zap-scan || true
-                docker run --rm --name zap-scan \
+                docker rm -fv zap-scan || true
+                docker run --name zap-scan \
                     --add-host=host.docker.internal:host-gateway \
+                    -v /zap/wrk \
                     ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
-                    -t http://host.docker.internal:5000 || true
+                    -t http://host.docker.internal:5000 \
+                    -r reporte_zap.html || true
+                docker cp zap-scan:/zap/wrk/reporte_zap.html ./reporte_zap.html
+                docker rm -fv zap-scan || true
                 '''
             }
         }

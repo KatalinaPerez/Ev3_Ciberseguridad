@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 from urllib.parse import urlparse
@@ -18,6 +19,11 @@ from markupsafe import escape
 from prometheus_client import Counter
 from prometheus_flask_exporter import PrometheusMetrics
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.serving import WSGIRequestHandler
+
+# FIX ZAP [10036]: Ocultar versión de Werkzeug y Python en la cabecera Server
+WSGIRequestHandler.server_version = "TiendaSegura"
+WSGIRequestHandler.sys_version = ""
 
 app = Flask(__name__)
 
@@ -53,6 +59,51 @@ metrics = PrometheusMetrics(app)
 metrics.info("tiendasegura_info", "Información de la aplicación", version="2.0.0-segura")
 LOGIN_OK = Counter("tiendasegura_login_exitoso_total", "Logins exitosos")
 LOGIN_FAIL = Counter("tiendasegura_login_fallido_total", "Logins fallidos")
+
+
+# ---------------------------------------------------------------------------
+# Protección CSRF y Cabeceras de Seguridad HTTP (FIX alertas OWASP ZAP)
+# ---------------------------------------------------------------------------
+def get_csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_hex(32)
+    return session["csrf_token"]
+
+
+def validar_csrf():
+    token_sesion = session.get("csrf_token", "")
+    token_form = request.form.get("csrf_token", "")
+    return bool(token_sesion and token_form and secrets.compare_digest(token_sesion, token_form))
+
+
+@app.after_request
+def agregar_cabeceras_seguridad(response):
+    # FIX ZAP [10020]: Anti-clickjacking
+    response.headers["X-Frame-Options"] = "DENY"
+    # FIX ZAP [10021]: Evitar MIME-sniffing
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    # FIX ZAP [10038]: Content Security Policy estricta
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self'; "
+        "img-src 'self' data:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none';"
+    )
+    # FIX ZAP [10063]: Permissions-Policy
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    # FIX ZAP [90004]: Aislamiento contra ataques Cross-Origin / Spectre
+    response.headers["Cross-Origin-Embedder-Policy"] = "require-corp"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    # Buenas prácticas adicionales
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -108,9 +159,6 @@ def init_db():
             f.write(f"Factura N° {1000 + i} - TiendaSegura\n")
 
 
-# ---------------------------------------------------------------------------
-# Plantillas (Diseño original conservado)
-# ---------------------------------------------------------------------------
 BASE = """
 <!doctype html><html lang="es"><head><meta charset="utf-8"><title>TiendaSegura</title></head>
 <body>
@@ -142,16 +190,21 @@ def health():
     return {"status": "ok"}
 
 
-# FIX: Prevención de SQL Injection, XSS y exposición de contraseñas en logs
+# FIX: Prevención de SQL Injection, XSS, CSRF y exposición de contraseñas en logs
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "GET":
+        csrf = get_csrf_token()
         return pagina(
-            """<form method="post">
+            f"""<form method="post">
+            <input type="hidden" name="csrf_token" value="{csrf}">
             Usuario: <input name="usuario"><br>
             Contraseña: <input name="password" type="password"><br>
             <button>Ingresar</button></form>"""
         )
+
+    if not validar_csrf():
+        return pagina("<p>Error: Token CSRF inválido o ausente.</p>"), 403
 
     usuario = request.form.get("usuario", "").strip()
     password = request.form.get("password", "")
@@ -201,7 +254,7 @@ def perfil(user_id):
     )
 
 
-# FIX: Prevención de SQL Injection (?) y XSS Reflejado (escape)
+# FIX: Prevención de SQL Injection (?), XSS Reflejado (escape) y ZAP [10031]
 @app.route("/buscar")
 def buscar():
     q = request.args.get("q", "")
@@ -212,16 +265,18 @@ def buscar():
     items = "".join(f"<li>{escape(f['nombre'])} - ${f['precio']}</li>" for f in filas)
     q_seguro = escape(q)
     return pagina(
-        f"""<form><input name="q" value="{q_seguro}"><button>Buscar</button></form>
+        f"""<form><input name="q" placeholder="Buscar producto..."><button>Buscar</button></form>
         <p>Resultados para: {q_seguro}</p><ul>{items}</ul>"""
     )
 
 
-# FIX: Prevención de XSS Almacenado (escape)
+# FIX: Prevención de XSS Almacenado (escape) y CSRF [10202]
 @app.route("/comentarios", methods=["GET", "POST"])
 def comentarios():
     db = get_db()
     if request.method == "POST":
+        if not validar_csrf():
+            return pagina("<p>Error: Token CSRF inválido o ausente.</p>"), 403
         autor = request.form.get("autor", "anónimo").strip() or "anónimo"
         texto = request.form.get("texto", "").strip()
         if texto:
@@ -229,8 +284,11 @@ def comentarios():
             db.commit()
     filas = db.execute("SELECT autor, texto FROM comentarios").fetchall()
     lista = "".join(f"<li><b>{escape(f['autor'])}</b>: {escape(f['texto'])}</li>" for f in filas)
+    csrf = get_csrf_token()
     return pagina(
-        f"""<form method="post">Nombre: <input name="autor"><br>
+        f"""<form method="post">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        Nombre: <input name="autor"><br>
         Comentario: <textarea name="texto"></textarea><br><button>Publicar</button></form>
         <ul>{lista}</ul>"""
     )
@@ -260,7 +318,7 @@ def diagnostico():
         salida = f"Error al ejecutar diagnóstico: {exc}"
 
     return pagina(
-        f"""<form>Host a verificar: <input name="host" value="{escape(host)}"><button>Ping</button></form>
+        f"""<form>Host a verificar: <input name="host" placeholder="127.0.0.1"><button>Ping</button></form>
         <pre>{escape(salida)}</pre>"""
     )
 
@@ -280,10 +338,12 @@ def factura():
         return pagina(f"<pre>{escape(f.read())}</pre>")
 
 
-# FIX: Prevención de Deserialización Insegura (reemplazo de pickle por json)
+# FIX: Prevención de Deserialización Insegura (json) y CSRF [10202]
 @app.route("/preferencias", methods=["GET", "POST"])
 def preferencias():
     if request.method == "POST":
+        if not validar_csrf():
+            return pagina("<p>Error: Token CSRF inválido o ausente.</p>"), 403
         datos = request.form.get("datos", "")
         try:
             decodificado = base64.b64decode(datos).decode("utf-8")
@@ -294,9 +354,12 @@ def preferencias():
         except Exception:
             return pagina("<p>Error: Formato de preferencias inválido (se esperaba JSON en Base64).</p>"), 400
 
+    csrf = get_csrf_token()
     ejemplo = base64.b64encode(json.dumps({"tema": "oscuro", "idioma": "es"}).encode("utf-8")).decode("utf-8")
     return pagina(
-        f"""<form method="post">Pega tus preferencias exportadas:<br>
+        f"""<form method="post">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        Pega tus preferencias exportadas:<br>
         <textarea name="datos" cols="60">{ejemplo}</textarea><br><button>Importar</button></form>"""
     )
 
@@ -340,4 +403,3 @@ def config_pagos():
 if __name__ == "__main__":
     init_db()
     app.run(host="0.0.0.0", port=5000, debug=False)
-    
